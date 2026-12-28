@@ -1,5 +1,5 @@
 
-# elasticsearch certificate update 
+# Elasticsearch certificate update 
 
 Updating the certificates for your Elasticsearch cluster is a critical maintenance task that ensures the continued security and integrity of your data. This guide will walk you through the essential steps involved in this process, aiming to minimize disruption and maintain the stability of your Elasticsearch environment. We'll cover everything from preparing your new certificates and securely distributing them across your nodes to updating the Elasticsearch configuration and performing a rolling restart. By following these instructions carefully, you can confidently update your Elasticsearch certificates and keep your cluster secure. Let's get started!
 
@@ -7,7 +7,9 @@ Befor Start please read full documentation of [Scuring Elasticserch Cluster](htt
 
 ## Checking the expiration date of the current certificate.
 
-In the first step, we need to check how much validity remains on our current certificate. We will use the following command for this purpose. Please note that all our processes are based on certificates in the `.p12` format. At this stage, all we need is the current SSL certificate file and its password.
+First, we need to check the remaining validity period of our current SSL certificate. To do this, we will use the following command.
+Please note that all procedures described in this document are based on certificates in the `.p12` format.
+At this stage, we only need the current SSL certificate file (.p12) and its associated password.
 
 #
 
@@ -31,80 +33,96 @@ You can also use the following commands for Kibana to find the certificate's exp
 openssl x509 -in /path/to/kibana/certs/certificate.cer.pem -noout -enddate
 openssl x509 -in /path/to/kibana/certs/rootCA-certificate.cer.pem -noout -enddate
 ```
-this certificates used for transport layer between nodes and http layer 
 
-If your Certificate Authority (CA) is about to expire, you can still use its private key file to generate a new CA certificate. In this case, this approach will be used. (Keeping Same)
+These certificates are used to secure communication between Elasticsearch nodes at the transport layer and client connections at the HTTP layer.
+
+### Recommended Approach: Generate a New CA with a New Key Pair
+
+Although it is technically possible to generate a new CA certificate using the existing private key, it is strongly recommended to replace both the CA certificate and its associated key pair as part of the certificate renewal process.
+
+Generating a completely new CA using the elasticsearch-certutil utility ensures proper key rotation and helps maintain a stronger security posture by eliminating reliance on the existing CA private key.
+
+Therefore, in this procedure, we will generate a new CA certificate and key pair using elasticsearch-certutil and subsequently issue new certificates for the Elasticsearch Transport and HTTP layers using the newly generated CA.
 
 #
+
+### Elasticsearch Certificate Generation and Renewal Procedure
+
 
 :toolbox: Step-by-Step Guide (Using `openssl` and `elasticsearch-certutil`)
 
-**🔓 1.Extract CA key and Cert From the `.p12`**
+**🔓 1.Generate a New Certificate Authority (CA)**
+
+First, generate a new Certificate Authority (CA) using the elasticsearch-certutil utility. This process generates a new CA certificate and its associated private key in `PKCS#12` (`.p12`) format.To verify the generated CA certificate and use it for issuing other certificates, extract its contents from the PKCS#12 file.
 
 ```shell
-#  Extract the CA private key
-openssl pkcs12 -in /path/to/elastic-stack-ca.p12 -nocerts -out rootCA.key -nodes
+# Command 1 : generate new ca with elasticsearch-certutil
+/path/to/elasticsearch/bin/elasticsearch-certutil ca --out /path/to/elastic-stack-ca.p12 --pass `password`
 
-# Extract the CA certificate
-openssl pkcs12 -in /path/to/elastic-stack-ca.p12 -clcerts -nokeys -out ca.crt
+# Command 2 : extract CA certificate from `PKCS#12` file 
+openssl pkcs12 -in /path/to/elastic-stack-ca.p12 -out /path/to/extract/rootCA.crt.pem -clcerts -nokeys -passin 'pass:`password`'
+
 ```
-You'll be prompted for the .p12 password.
-
-#
-
-**🔄 2. Re-issue the CA Certificate with Extended Validity**
-
-Now re-use the extracted `ca.key` to issue a new CA cert (valid for e.g., 5 more years):
-
-```shell
-openssl req -x509 -new -nodes -key /path/to/rootCA.key -sha256 -days 1825 -out /path/to/new/rootCA.crt -subj "/CN=Elastic Stack CA"
-```
-You can use -days as needed (e.g., 3650 = 10 years).
-
-> ⚠️ Note
-> 
-> also you can verify expireation date of new root Ca Certificate File
-
-```shell
-openssl x509 -in /path/to/new/rootCA.crt -noout -dates
-```
-
-#
-
-**🏗 3. (Optional) Rebuild a New .p12 if You Need to Repackage It**
-
-If you want to repackage the new cert + existing key into a new `.p12`:
-
-```shell
-openssl pkcs12 -export -inkey /path/to/rootCA.key -in /path/to/new/rootCA.crt -out /path/to/new/elastic-stack-ca.p12 -name "elastic-stack-ca"
-```
-
-> ⚠️ Note
+> ⚠️ NOTE 
 >
-> Similar to the previous case, we can also check the validity period of the new SSL certificate here as follows:
+>  It is not necessary to provide CA or certificate passwords directly in the command line. If no password is specified, openssl or elasticsearch-certutil will interactively prompt you to enter it when required.
+
+> ⚠️ NOTE
+>
+> The extracted private key is highly sensitive and must be stored securely. Avoid leaving an unencrypted private key on disk longer than necessary.
+
+**🔓 2. Verify the CA Certificate**
+
+Before proceeding with certificate generation, verify the CA certificate's validity, expiration date, and CA attributes.
+
 
 ```shell
-openssl pkcs12 -in /path/to/new/elastic-stack-ca.p12 -nokeys | openssl x509 -noout -enddate
+#  Check the certificate's validity period:
+openssl x509 -in /path/to/extract/rootCA.crt.pem  -noout -dates
+
+#  Display certificate details:
+openssl x509 -in /path/to/extract/rootCA.crt.pem -noout -text
 ```
+
+Verify the following attributes:
+
+- The certificate is currently valid.
+- The Not Before and Not After dates are correct.
+- The Basic Constraints extension contains CA:TRUE.
+- The certificate uses the expected Subject and Issuer information.
+
 
 ## Reissue Node/HTTP/Client Certs
 
-🛠️ Step-by-Step: Reissue Certs Using `instance.yml` + `New CA` + `elasticsearch-certutil` 
+**  4. Generate Elasticsearch Transport | HTTP | Kibana Layer Certificates**
 
-📁 Example instance.yml
-Here’s what your instance.yml might look like:
+🛠️ In this step, generate individual certificates for Elasticsearch nodes to secure communication between cluster members at the Transport layer.
+Create an `instances.yml` file containing the details of each Elasticsearch node, including its hostname, IP address, and required Subject Alternative Names (SANs).
 
-> ⚠️ NOTE 
-> 
-> Do this method for create both http and transport layer cert bases of this example
+Here’s what your `instance.yml` might look like:
 
 ```yaml
 instances:
-  - name: es-node-1
+  - name: es-master
     dns:
-      - es-node-1.example.com
+      - es-master.example.com
+      - es-master
     ip:
       - 192.168.1.10
+
+  - name: es-hot
+    dns:
+      - es-hot.example.com
+      - es-hot
+    ip:
+      - 192.168.1.11
+
+  - name: es-warm
+    dns:
+      - es-warm.example.com
+      - es-warm
+    ip:
+      - 192.168.1.12
 ```
 
 #
