@@ -57,21 +57,23 @@ First, generate a new Certificate Authority (CA) using the elasticsearch-certuti
 
 ```shell
 # Command 1 : generate new ca with elasticsearch-certutil
-/path/to/elasticsearch/bin/elasticsearch-certutil ca --out /path/to/elastic-stack-ca.p12 --pass `password`
+/path/to/elasticsearch/bin/elasticsearch-certutil ca --out /path/to/elastic-stack-ca.p12 --pass `<CA_PASSWORD>`
 
 # Command 2 : extract CA certificate from `PKCS#12` file 
-openssl pkcs12 -in /path/to/elastic-stack-ca.p12 -out /path/to/extract/rootCA.crt.pem -clcerts -nokeys -passin 'pass:`password`'
+openssl pkcs12 -in /path/to/elastic-stack-ca.p12 -out /path/to/extract/rootCA.crt.pem -cacerts -nokeys -passin 'pass:`<CA_PASSWORD>`'
 
 ```
 > ⚠️ NOTE 
 >
 >  It is not necessary to provide CA or certificate passwords directly in the command line. If no password is specified, openssl or elasticsearch-certutil will interactively prompt you to enter it when required.
 
+
 > ⚠️ NOTE
 >
 > The extracted private key is highly sensitive and must be stored securely. Avoid leaving an unencrypted private key on disk longer than necessary.
 
-**🔓 2. Verify the CA Certificate**
+
+**🔓 2.Verify the CA Certificate**
 
 Before proceeding with certificate generation, verify the CA certificate's validity, expiration date, and CA attributes.
 
@@ -94,7 +96,7 @@ Verify the following attributes:
 
 ## Reissue Node/HTTP/Client Certs
 
-**  4. Generate Elasticsearch Transport | HTTP | Kibana Layer Certificates**
+**✅ 3. Generate Elasticsearch Transport | HTTP | Kibana Layer Certificates**
 
 🛠️ In this step, generate individual certificates for Elasticsearch nodes to secure communication between cluster members at the Transport layer.
 Create an `instances.yml` file containing the details of each Elasticsearch node, including its hostname, IP address, and required Subject Alternative Names (SANs).
@@ -103,6 +105,7 @@ Here’s what your `instance.yml` might look like:
 
 ```yaml
 instances:
+
   - name: es-master
     dns:
       - es-master.example.com
@@ -125,37 +128,71 @@ instances:
       - 192.168.1.12
 ```
 
+
+
+Generate the Transport layer certificates using the newly generated CA:
+
+```shell
+/usr/share/elasticsearch/bin/elasticsearch-certutil cert \
+    --ca /path/to/elastic-stack-ca.p12 \
+    --ca-pass `<CA_PASSWORD>` \
+    --pass `<CERT_PASSWORD>`  \
+    --in /path/to/instances.yml \
+    --silent \
+    --out /path/to/transport-cert.zip
+```
+
+Each node will receive an individual certificate containing its corresponding hostname, IP address, and SAN entries.
+
 #
 
-**✅ Step 1: Place your CA cert & key (or .p12) in one folder**
-You must have either:
-* `ca-cert.pem` and `ca.key` (PEM format), or
-* `elastic-stack-ca.p12` (PKCS#12 bundle)
+**✅ 4. Generate HTTP Layer Certificates for Elasticsearch and Kibana**
 
-#
+In this step, generate certificates for the HTTP interfaces of Elasticsearch and Kibana to secure client-to-server communication.
 
-**✅ Step 2: Run the command to generate signed certs**
+Create a separate instances.yml file containing the hostname, IP address, and required SAN entries for each HTTP endpoint.
 
+Example `instances.yml`:
+
+```yaml
+instances:
+  - name: elasticsearch-http
+    dns:
+      - elasticsearch.example.com
+    ip:
+      - 192.168.1.20
+
+  - name: kibana-http
+    dns:
+      - kibana.example.com
+    ip:
+      - 192.168.1.30
 ```
-# If you use .p12 bundle:
 
-elasticsearch-certutil cert --silent -in /path/to/instances.yml --out /path/to/output/elastic-certificates.zip --pass `password` ./path/to/elastic-stack-ca.p12  --ca-pass `password`
+> ⚠️ NOTE 
+>
+>  You can also use the same certificate for both Elasticsearch HTTP and Kibana HTTPS.
+> You can also use the same certificate for both Elasticsearch HTTP and Kibana HTTPS, provided that the certificate's Subject Alternative Name (SAN) extension includes all DNS names and IP addresses used to access both services.
+> If both services are accessed through the same hostname or IP address, the same SAN entry can be used. Otherwise, include all required DNS names and IP addresses in the certificate's SAN configuration.
+> The hostname or IP address used by clients to connect to each service must match one of the entries in the certificate's SAN extension. Otherwise, TLS hostname verification may fail.
 
-# If you use PEM files:
+Generate the HTTP certificates using the same newly generated CA:
 
-elasticsearch-certutil cert \
-  --ca-cert ca-cert.pem \
-  --ca-key ca.key \
-  --in instance.yml \
-  --out certs.zip \
-  --pem
-
+```shell
+/usr/share/elasticsearch/bin/elasticsearch-certutil cert \
+    --ca /path/to/elastic-stack-ca.p12 \
+    --ca-pass `<CA_PASSWORD>` \
+    --pass `<CERT_PASSWORD>`  \
+    --in /path/to/instances.yml \
+    --silent \
+    --out /path/to/http-cert.zip
 ```
+
 After this step you have two file `http-cert.zip` and `transport-cert.zip`
 
 #
 
-**✅ Step 3: Unzip the output and distribute the certs**
+**✅ 5.Unzip the output and distribute the certs**
 
 ```shell
 unzip http-cert.zip -d ./
@@ -176,16 +213,54 @@ Then Extract certificate & Key & chain file of http cert file for kibana
 
 ```shell
 
-openssl pkcs12 -in /path/to/http-cert.p12 -password pass:`password` -nocerts -nodes > /path/to/ext-cert/client.key
-openssl pkcs12 -in /path/to/http-cert.p12 -password pass:`password` -clcerts -nokeys > /path/to/ext-cert/client.cer
-openssl pkcs12 -in /path/to/http-cert.p12 -password pass:`password` -clcerts -nokeys -chain > /path/to/ext-cert/client-ca.cer
+openssl pkcs12 -in /path/to/http-cert.p12 -password pass:`<CERT_PASSWORD>` -nocerts -nodes > /path/to/ext-cert/client.key
+openssl pkcs12 -in /path/to/http-cert.p12 -password pass:`<CERT_PASSWORD>` -clcerts -nokeys > /path/to/ext-cert/client.cer
+openssl pkcs12 -in /path/to/http-cert.p12 -password pass:`<CERT_PASSWORD>` -cacerts -nokeys > /path/to/ext-cert/client-ca.cer
 ```
 
-after done process we talk about this commands 
+The following commands are used to extract the required components from the Elasticsearch HTTP certificate (`.p12`) for configuring HTTPS on Kibana.
+  - 1. Private Key (`client.key`): The `-nocerts` option excludes certificates, while `-nodes` extracts the private key without applying additional encryption or a passphrase.
+  - 2. Server Certificate (`client.crt`): The `-clcerts` option extracts the leaf certificate, excluding CA certificates. The `-nokeys` option ensures that no private keys are included in the output.
+  - 3. CA Certificate Chain (`client-ca.crt`): The `-cacerts` option extracts CA certificates stored in the `PKCS#12` file, while `-nokeys` excludes private keys.
 
 #
 
-**✅ Step 4: replace new certificate files into elasticsearch | Kibana | logstash**
+**✅ 6.Certificate Verification**
+
+After extraction, the server certificate must be verified against its issuing CA to ensure its authenticity and establish a trusted certificate chain.
+
+Use the following command:
+
+```shell
+# Verify the server certificate using the CA certificate extracted from the PKCS#12 file
+openssl verify -CAfile /path/to/ext-cert/client-ca.crt /path/to/ext-cert/client.crt
+
+# Verify the server certificate using the original Root CA certificate generated in Step 1
+openssl verify -CAfile /path/to/extract/rootCA.crt.pem /path/to/ext-cert/client.crt
+```
+
+Explanation:
+
+Both commands perform certificate verification using two different CA certificate files:
+- The first command uses the CA certificate extracted from the HTTP PKCS#12 file.
+- The second command uses the original Root CA certificate generated in Step 1.
+Both CA certificates should represent the same Certificate Authority and contain the same public key. The only difference is their source: one was extracted from the PKCS#12 file, while the other was obtained directly from the original CA certificate.
+
+Therefore, both verification commands should return OK, provided that the certificate chain and trust configuration are correct.
+
+Note: You can compare the SHA-256 fingerprints of both CA certificates to confirm that they are identical
+
+```shell
+openssl x509 -in client-ca.crt -noout -fingerprint -sha256
+
+openssl x509 -in rootCA.crt.pem -noout -fingerprint -sha256
+```
+
+The fingerprints should match exactly.
+
+#
+
+**✅ 7.replace new certificate files into elasticsearch | Kibana | logstash**
 
 ```shell
 cd /path/to/elasticsearch/
